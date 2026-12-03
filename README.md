@@ -1,6 +1,6 @@
 # NUT integration with ATS input sensors
 
-The Home Assistant core `nut` integration (from HA 2026.10.1) with the changes from
+The Home Assistant core `nut` integration (from HA 2026.12.0) with the changes from
 [home-assistant/core#186565](https://github.com/home-assistant/core/pull/186565), packaged for HACS so it can be tested
 before the PR is merged.
 

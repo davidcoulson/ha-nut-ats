@@ -1,5 +1,5 @@
 {
   "name": "Network UPS Tools (NUT) with ATS sensors",
-  "homeassistant": "2026.10.1",
+  "homeassistant": "2026.12.0",
   "render_readme": true
 }
