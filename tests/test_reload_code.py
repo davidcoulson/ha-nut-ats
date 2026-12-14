@@ -49,10 +49,10 @@ def edit_code() -> Iterator[Callable[[str, str], None]]:
     """Append to a real package file for one test; the original comes back after."""
     saved: dict[Path, bytes] = {}
 
-    def edit(name: str, text: str) -> None:
+    def edit(name: str, text: str, *, replace: bool = False) -> None:
         path = ROOT / name
         saved.setdefault(path, path.read_bytes())
-        path.write_text(saved[path].decode() + text)
+        path.write_text(text if replace else saved[path].decode() + text)
 
     yield edit
     for path, data in saved.items():
@@ -729,6 +729,7 @@ async def test_reload_clears_only_the_running_versions_restart_repair(
             severity=ir.IssueSeverity.WARNING,
             translation_key="x",
         )
+    baseline(hass)
     _clear_restart_repairs(hass)
     assert set(ir.async_get(hass).issues) == {
         ("marketplace", "restart_required_3_tags/1.2.4"),
@@ -786,6 +787,12 @@ async def test_a_setup_that_raises_after_the_swap_puts_the_previous_code_back(
     assert other.state is ConfigEntryState.LOADED
 
 
+def baseline(hass: HomeAssistant) -> None:
+    """The requirements this process started with, as an entry setup records them."""
+    data = hass.data.setdefault(f"{DOMAIN}_hot_reload", {})
+    data["requirements"] = current()._REQUIREMENTS
+
+
 def restart_repairs(hass: HomeAssistant) -> None:
     """Marketplace's restart repairs: two of ours, and two that are not."""
     for domain, issue_id, issue_domain in (
@@ -816,6 +823,7 @@ async def test_same_python_clears_every_restart_repair_for_us(
 ) -> None:
     """A different signature leaves them; the same one (no Python change) drops ours."""
     restart_repairs(hass)
+    baseline(hass)
     monkeypatch.setattr(current(), "_RUNNING_CODE", "old")
     monkeypatch.setattr(current(), "_code_signature", lambda: "new")
     await current()._async_clear_if_same_code(hass)
@@ -899,3 +907,196 @@ async def test_a_failed_unload_keeps_the_listener(
     ):
         assert not await hass.config_entries.async_unload(init_integration.entry_id)
     assert listeners() == before
+
+
+def restart_repair(
+    hass: HomeAssistant, version: str, issue_domain: str = DOMAIN
+) -> str:
+    """One Marketplace restart repair; returns its issue id."""
+    issue_id = f"restart_required_123_tags/{version}"
+    ir.async_create_issue(
+        hass,
+        "marketplace",
+        issue_id,
+        is_fixable=True,
+        issue_domain=issue_domain,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="restart_required",
+    )
+    return issue_id
+
+
+def repairs(hass: HomeAssistant) -> set[str]:
+    """The ids of the Marketplace's repairs."""
+    return {i for (d, i) in ir.async_get(hass).issues if d == "marketplace"}
+
+
+def manifest_text(**changes: Any) -> str:
+    """The manifest as it is now, with some keys changed."""
+    manifest = json.loads((current_dir() / "manifest.json").read_text())
+    return json.dumps(manifest | changes)
+
+
+def current_dir() -> Path:
+    """The folder of the package that is running."""
+    return Path(current().__file__).parent
+
+
+async def test_a_rollback_leaves_the_restart_repair(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    edit_code: Callable[..., None],
+) -> None:
+    await add_entry(hass, "Second")
+    edit_code("__init__.py", wrap_setup(before=fail_for("Second")))
+    edit_code("manifest.json", manifest_text(version="2.0.0"), replace=True)
+    waiting = restart_repair(hass, "v2.0.0")
+    await hass.async_block_till_done()
+
+    with pytest.raises(HomeAssistantError, match="previous code is running again"):
+        await reload_code(hass)
+
+    assert waiting in repairs(hass)  # the first entry's setup did not clear it
+
+
+@pytest.mark.parametrize("text", ["{", "[]"])
+async def test_an_unreadable_manifest_clears_nothing(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    edit_code: Callable[..., None],
+    text: str,
+) -> None:
+    edit_code("manifest.json", text, replace=True)
+    assert current()._code_signature() is None
+    assert current()._requirements() is None
+    waiting = restart_repair(hass, "1.0.1")
+    await hass.async_block_till_done()
+    assert waiting in repairs(hass)
+
+
+async def test_a_repair_raised_during_the_check_is_not_cleared(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    late: list[str] = []
+    real = hass.async_add_executor_job
+
+    async def job(func: Any, *args: Any) -> Any:
+        result = await real(func, *args)
+        late.append(restart_repair(hass, "9.9.9"))  # raised while the check ran
+        return result
+
+    first = restart_repair(hass, "1.0.1")
+    with patch.object(hass, "async_add_executor_job", job):
+        await current()._async_clear_if_same_code(hass)
+
+    assert repairs(hass) == set(late)
+    assert first not in repairs(hass)
+
+
+async def test_changed_requirements_leave_the_restart_repair(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    edit_code: Callable[..., None],
+) -> None:
+    edit_code(
+        "manifest.json",
+        manifest_text(requirements=["some-new-package==1.0"]),
+        replace=True,
+    )
+    waiting = restart_repair(hass, "1.0.1")
+    await hass.async_block_till_done()
+    assert waiting in repairs(hass)
+
+
+async def test_a_reload_with_new_requirements_leaves_the_restart_repair(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    edit_code: Callable[..., None],
+) -> None:
+    edit_code(
+        "manifest.json",
+        manifest_text(version="2.0.0", requirements=["some-new-package==1.0"]),
+        replace=True,
+    )
+    waiting = restart_repair(hass, "v2.0.0")
+    await hass.async_block_till_done()
+
+    await reload_code(hass)
+
+    assert init_integration.state is ConfigEntryState.LOADED
+    assert waiting in repairs(hass)  # the new package is installed only by a restart
+
+    # A later entry setup (say, a retry) keeps the same rule
+    await current()._async_setup_entry_done(hass)
+    assert waiting in repairs(hass)
+
+
+async def test_a_reload_sweeps_a_repair_raised_during_it(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    edit_code: Callable[..., None],
+) -> None:
+    edit_code("const.py", "\n# changed\n")
+    real_setup = hass.config_entries.async_setup
+
+    async def setup(entry_id: str) -> bool:
+        restart_repair(hass, "1.0.1")  # raised while the new code is being set up
+        return await real_setup(entry_id)
+
+    with patch.object(hass.config_entries, "async_setup", setup):
+        await reload_code(hass)
+
+    assert repairs(hass) == set()
+
+
+async def test_a_check_started_before_a_reload_does_not_clear_during_it(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    running = f"{DOMAIN}_hot_reload_running"
+    hass.data[running] = True  # keeps the listener from clearing it on creation
+    waiting = restart_repair(hass, "1.0.1")
+    await hass.async_block_till_done()
+    hass.data.pop(running)
+    real = hass.async_add_executor_job
+
+    async def job(func: Any, *args: Any) -> Any:
+        result = await real(func, *args)
+        hass.data[running] = True  # a reload begins while the check runs
+        return result
+
+    with patch.object(hass, "async_add_executor_job", job):
+        await current()._async_clear_if_same_code(hass)
+
+    assert waiting in repairs(hass)
+    hass.data.pop(running)
+
+
+async def test_a_repair_raised_during_the_final_check_is_checked_again(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    edit_code: Callable[..., None],
+) -> None:
+    edit_code("const.py", "\n# changed\n")
+    real = hass.async_add_executor_job
+    late: list[str] = []
+
+    async def job(func: Any, *args: Any) -> Any:
+        result = await real(func, *args)
+        if getattr(func, "__name__", "") == "read" and not late:
+            late.append(restart_repair(hass, "1.0.1"))  # during the reload's own check
+        return result
+
+    with patch.object(hass, "async_add_executor_job", job):
+        await reload_code(hass)
+        await hass.async_block_till_done()
+
+    assert repairs(hass) == set()
+
+
+async def test_a_reload_with_no_entry_loaded_still_works(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    await hass.config_entries.async_remove(init_integration.entry_id)
+    old = current()
+    await reload_code(hass)  # nothing to set up, so nothing to check afterwards
+    assert current() is not old
