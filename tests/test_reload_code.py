@@ -19,7 +19,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import issue_registry as ir
 
-from custom_components.nut import _CODE_VERSION, _clear_marketplace_restart
+from custom_components.nut import _CODE_VERSION, _clear_restart_repairs
 from custom_components.nut.const import DOMAIN
 
 PACKAGE = "custom_components.nut"
@@ -264,6 +264,9 @@ async def test_a_late_setup_error_puts_the_previous_code_back(
     """The new code fails after its platforms are up: no new entities are left."""
     old = current()
     count = len(hass.states.async_entity_ids())
+    listeners = hass.bus.async_listeners().get(
+        ir.EVENT_REPAIRS_ISSUE_REGISTRY_UPDATED, 0
+    )
     edit_code("__init__.py", wrap_setup(after="    raise RuntimeError('boom')\n"))
 
     with pytest.raises(HomeAssistantError, match=r"did not set up.*previous code"):
@@ -272,6 +275,10 @@ async def test_a_late_setup_error_puts_the_previous_code_back(
     assert current() is old
     assert init_integration.state is ConfigEntryState.LOADED
     assert len(hass.states.async_entity_ids()) == count
+    assert (
+        hass.bus.async_listeners().get(ir.EVENT_REPAIRS_ISSUE_REGISTRY_UPDATED, 0)
+        == listeners
+    )
 
 
 async def test_a_rollback_fires_an_event_with_the_old_version(
@@ -704,9 +711,7 @@ async def test_an_entry_added_during_the_reload_is_rolled_back_too(
 async def test_reload_clears_only_the_running_versions_restart_repair(
     hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setitem(
-        _clear_marketplace_restart.__globals__, "_CODE_VERSION", "1.2.3"
-    )
+    monkeypatch.setitem(_clear_restart_repairs.__globals__, "_CODE_VERSION", "1.2.3")
     for domain, issue_id, issue_domain in (
         ("marketplace", "restart_required_1_tags/1.2.3", DOMAIN),
         ("marketplace", "restart_required_2_tags/v1.2.3", DOMAIN),
@@ -724,7 +729,7 @@ async def test_reload_clears_only_the_running_versions_restart_repair(
             severity=ir.IssueSeverity.WARNING,
             translation_key="x",
         )
-    _clear_marketplace_restart(hass)
+    _clear_restart_repairs(hass)
     assert set(ir.async_get(hass).issues) == {
         ("marketplace", "restart_required_3_tags/1.2.4"),
         ("marketplace", "restart_required_4_tags/1.2.3"),
@@ -736,3 +741,161 @@ async def test_reload_clears_only_the_running_versions_restart_repair(
 def test_code_version_is_the_manifest_version() -> None:
     manifest = json.loads((ROOT / "manifest.json").read_text())
     assert manifest["version"] == _CODE_VERSION
+
+
+async def test_an_entry_removed_during_the_reload_is_skipped(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    other = await add_entry(hass, "Second")
+    real_setup = hass.config_entries.async_setup
+
+    async def setup(entry_id: str) -> bool:
+        if entry_id == init_integration.entry_id:  # first up: the other goes meanwhile
+            await hass.config_entries.async_remove(other.entry_id)
+        return await real_setup(entry_id)
+
+    old = current()
+    with patch.object(hass.config_entries, "async_setup", setup):
+        await reload_code(hass)
+
+    assert hass.config_entries.async_get_entry(other.entry_id) is None
+    assert init_integration.state is ConfigEntryState.LOADED
+    assert current() is not old
+
+
+async def test_a_setup_that_raises_after_the_swap_puts_the_previous_code_back(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    other = await add_entry(hass, "Second")
+    old = current()
+    real_setup = hass.config_entries.async_setup
+
+    async def setup(entry_id: str) -> bool:
+        if entry_id == init_integration.entry_id and current() is not old:
+            raise OperationNotAllowed("state changed")
+        return await real_setup(entry_id)
+
+    with (
+        patch.object(hass.config_entries, "async_setup", setup),
+        pytest.raises(HomeAssistantError, match="previous code is running again"),
+    ):
+        await reload_code(hass)
+
+    assert current() is old
+    assert init_integration.state is ConfigEntryState.LOADED
+    assert other.state is ConfigEntryState.LOADED
+
+
+def restart_repairs(hass: HomeAssistant) -> None:
+    """Marketplace's restart repairs: two of ours, and two that are not."""
+    for domain, issue_id, issue_domain in (
+        ("marketplace", "restart_required_1_tags/1.2.3", DOMAIN),
+        ("marketplace", "restart_required_1_tags/1.2.4", DOMAIN),
+        ("marketplace", "restart_required_2_tags/1.2.3", "ssh"),
+        ("marketplace", "critical_x/1.2.3", DOMAIN),
+    ):
+        ir.async_create_issue(
+            hass,
+            domain,
+            issue_id,
+            is_fixable=False,
+            issue_domain=issue_domain,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key="x",
+        )
+
+
+KEPT_REPAIRS = {
+    ("marketplace", "restart_required_2_tags/1.2.3"),
+    ("marketplace", "critical_x/1.2.3"),
+}
+
+
+async def test_same_python_clears_every_restart_repair_for_us(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A different signature leaves them; the same one (no Python change) drops ours."""
+    restart_repairs(hass)
+    monkeypatch.setattr(current(), "_RUNNING_CODE", "old")
+    monkeypatch.setattr(current(), "_code_signature", lambda: "new")
+    await current()._async_clear_if_same_code(hass)
+    assert len(ir.async_get(hass).issues) == 4
+    monkeypatch.setattr(current(), "_code_signature", lambda: "old")
+    await current()._async_clear_if_same_code(hass)
+    assert set(ir.async_get(hass).issues) == KEPT_REPAIRS
+
+
+async def test_unreadable_code_clears_nothing(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    restart_repairs(hass)
+    monkeypatch.setattr(current(), "_RUNNING_CODE", None)
+    await current()._async_clear_if_same_code(hass)
+    assert len(ir.async_get(hass).issues) == 4
+
+
+async def test_a_new_repair_is_cleared_by_the_listener(
+    hass: HomeAssistant,
+    init_integration: MockConfigEntry,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Marketplace raises its repair after setup: dropped if the Python is unchanged."""
+    monkeypatch.setattr(current(), "_code_signature", lambda: current()._RUNNING_CODE)
+    restart_repairs(hass)
+    await hass.async_block_till_done()
+    assert set(ir.async_get(hass).issues) == KEPT_REPAIRS
+
+
+def test_signature_follows_python_and_requirements(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "a.py").write_text("x = 1")
+    (tmp_path / "sub" / "b.py").write_text("y = 2")
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"requirements": []}')
+    monkeypatch.setattr(current(), "__file__", str(tmp_path / "__init__.py"))
+    base = current()._code_signature()
+    manifest.write_text('{"requirements": ["foo==1"]}')
+    assert current()._code_signature() != base
+    manifest.write_text('{"requirements": []}')
+    assert current()._code_signature() == base
+    (tmp_path / "sub" / "b.py").write_text("y = 3")
+    assert current()._code_signature() != base
+    manifest.unlink()
+    assert current()._code_signature() is None
+
+
+async def test_one_listener_and_it_goes_with_the_last_entry(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    def listeners() -> int:
+        return hass.bus.async_listeners().get(
+            ir.EVENT_REPAIRS_ISSUE_REGISTRY_UPDATED, 0
+        )
+
+    before = listeners()
+    await current()._async_setup_entry_done(hass)  # as a second entry's setup would
+    assert listeners() == before
+
+    second = await add_entry(hass, "Second")
+    assert await hass.config_entries.async_unload(init_integration.entry_id)
+    assert listeners() == before  # another entry is still loaded
+    assert await hass.config_entries.async_unload(second.entry_id)
+    assert listeners() == before - 1
+
+
+async def test_a_failed_unload_keeps_the_listener(
+    hass: HomeAssistant, init_integration: MockConfigEntry
+) -> None:
+    def listeners() -> int:
+        return hass.bus.async_listeners().get(
+            ir.EVENT_REPAIRS_ISSUE_REGISTRY_UPDATED, 0
+        )
+
+    before = listeners()
+    with patch.object(
+        hass.config_entries, "async_unload_platforms", AsyncMock(return_value=False)
+    ):
+        assert not await hass.config_entries.async_unload(init_integration.entry_id)
+    assert listeners() == before
