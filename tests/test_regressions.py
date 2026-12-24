@@ -355,3 +355,13 @@ async def test_every_advertised_action_passes_schema(
         ACTION_SCHEMA(
             {"device_id": device.id, "domain": DOMAIN, "type": "arbitrary_string"}
         )
+
+
+async def test_alarm_sensor_exists_without_an_alarm(
+    hass, mock_nut_client, entity_registry
+):
+    """An alarm raised after setup needs an entity to show it."""
+    entry = make_entry(hass, unique_id="alarm")
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entity_registry.async_get_entity_id("sensor", DOMAIN, "alarm_ups.alarm")

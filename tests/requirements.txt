@@ -1,5 +1,7 @@
-# The review's Home Assistant and test-plugin versions (Python 3.14).
-pytest-homeassistant-custom-component==0.13.371
-homeassistant==2026.10.0
+# Home Assistant 2026.12.3 (Python 3.14). No test-plugin release targets 2026.12 yet, so these pins
+# need `uv pip install --override` for homeassistant and sqlalchemy==2.1.9, habluetooth==7.1.2, and
+# a stub for homeassistant.components.logger._clear_logger_overwrites before pytest starts.
+pytest-homeassistant-custom-component==0.13.375
+homeassistant==2026.12.3
 aionut==4.3.4
 ruff==0.14.0

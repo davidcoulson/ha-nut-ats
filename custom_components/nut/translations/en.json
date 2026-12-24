@@ -156,6 +156,7 @@
       "battery_charger_status": {
         "name": "Charging status",
         "state": {
+          "charged": "Charged",
           "charging": "Charging",
           "disabled": "Disabled",
           "discharging": "Discharging",
@@ -320,12 +321,6 @@
       "input_load": {
         "name": "Input load"
       },
-      "input_number_frequency": {
-        "name": "Input {input_number} frequency"
-      },
-      "input_number_voltage": {
-        "name": "Input {input_number} voltage"
-      },
       "input_phases": {
         "name": "Input phases",
         "unit_of_measurement": "phase"
@@ -338,12 +333,6 @@
       },
       "input_sensitivity": {
         "name": "Input power sensitivity"
-      },
-      "input_source": {
-        "name": "Input source"
-      },
-      "input_source_preferred": {
-        "name": "Preferred input source"
       },
       "input_transfer_high": {
         "name": "High voltage transfer"
@@ -552,8 +541,17 @@
       "ups_watchdog_status": {
         "name": "Watchdog status"
       },
-      "ups_power": {
-        "name": "Apparent power"
+      "input_number_frequency": {
+        "name": "Input {input_number} frequency"
+      },
+      "input_number_voltage": {
+        "name": "Input {input_number} voltage"
+      },
+      "input_source": {
+        "name": "Input source"
+      },
+      "input_source_preferred": {
+        "name": "Preferred input source"
       }
     },
     "switch": {

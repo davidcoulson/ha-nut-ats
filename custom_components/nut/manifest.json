@@ -1,6 +1,9 @@
 {
   "domain": "nut",
   "name": "Network UPS Tools (NUT)",
+  "categories": [
+    "energy.backup_power"
+  ],
   "codeowners": [
     "@bdraco",
     "@ollo69",
@@ -8,6 +11,9 @@
     "@tdfountain"
   ],
   "config_flow": true,
+  "connectivity": [
+    "network"
+  ],
   "documentation": "https://www.home-assistant.io/integrations/nut",
   "integration_type": "device",
   "iot_class": "local_polling",
