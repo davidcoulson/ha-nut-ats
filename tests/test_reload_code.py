@@ -1100,3 +1100,38 @@ async def test_a_reload_with_no_entry_loaded_still_works(
     old = current()
     await reload_code(hass)  # nothing to set up, so nothing to check afterwards
     assert current() is not old
+
+
+async def _set_up(hass, mock_nut_client):
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_HOST: "mock", CONF_PORT: 3493})
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    return entry
+
+
+async def test_reload_code_refreshes_the_integration_record(hass, mock_nut_client):
+    from homeassistant.loader import DATA_INTEGRATIONS
+
+    await _set_up(hass, mock_nut_client)
+    old = hass.data[DATA_INTEGRATIONS][DOMAIN]
+    with patch("aionut.AIONUTClient", mock_nut_client.factory):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
+        await hass.async_block_till_done()
+    assert hass.data[DATA_INTEGRATIONS][DOMAIN] is not old
+
+
+async def test_reload_code_refuses_when_the_files_are_not_accepted(
+    hass, mock_nut_client
+):
+    import pytest
+
+    from homeassistant.exceptions import HomeAssistantError
+
+    await _set_up(hass, mock_nut_client)
+    with (
+        patch("homeassistant.loader.async_get_custom_components", return_value={}),
+        patch("custom_components.nut.async_get_custom_components", return_value={}),
+        pytest.raises(HomeAssistantError, match="does not accept the files"),
+    ):
+        await hass.services.async_call(DOMAIN, "reload_code", {}, blocking=True)
